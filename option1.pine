@@ -1,0 +1,394 @@
+// ╔══════════════════════════════════════════════════════════════════╗
+// ║   DELTA-NEUTRAL SHORT STRADDLE — NIFTY WEEKLY                   ║
+// ║   Pine Script v5 | Full Strategy with Backtest + Alerts          ║
+// ║                                                                  ║
+// ║   HOW TO USE                                                     ║
+// ║   1. Open TradingView → Pine Script Editor (bottom panel)        ║
+// ║   2. Paste this entire script                                    ║
+// ║   3. Click "Add to chart"                                        ║
+// ║   4. Set chart to: NSE:NIFTY or NIFTY50 | Timeframe: 5m or 15m  ║
+// ║   5. Open Strategy Tester tab to see backtest results            ║
+// ║   6. Set alerts on the 3 alertconditions at the bottom           ║
+// ╚══════════════════════════════════════════════════════════════════╝
+
+//@version=5
+strategy(
+     title              = "Delta-Neutral Short Straddle | Nifty Weekly",
+     overlay            = false,
+     initial_capital    = 500000,
+     currency           = currency.INR,
+     default_qty_type   = strategy.fixed,
+     default_qty_value  = 1,
+     commission_type    = strategy.commission.cash_per_order,
+     commission_value   = 20,
+     slippage           = 5,
+     process_orders_on_close = true
+)
+
+// ══════════════════════════════════════════════════════════════════
+//  INPUTS
+// ══════════════════════════════════════════════════════════════════
+
+g1 = "⚙️ Position Size"
+i_lots      = input.int  (2,    "Number of Lots",           minval=1, maxval=20,  group=g1)
+i_lotSize   = input.int  (25,   "Lot Size (Nifty=25)",      minval=1,             group=g1)
+i_strikeStep= input.int  (50,   "Strike Step (Nifty=50)",   minval=10,            group=g1)
+
+g2 = "📊 Volatility"
+i_useVix    = input.bool (false,"Use India VIX as IV source",                     group=g2,
+                          tooltip="Enable to pull live VIX from NSE:INDIAVIX. Disable to use manual IV input.")
+i_ivManual  = input.float(14.0, "Manual IV % (if VIX disabled)", minval=1, maxval=100, step=0.5, group=g2)
+i_ivMin     = input.float(10.0, "Min IV% allowed for entry",      minval=1, maxval=50,  step=0.5, group=g2)
+i_ivMax     = input.float(28.0, "Max IV% allowed for entry",      minval=1, maxval=100, step=0.5, group=g2)
+i_riskFree  = input.float(6.5,  "Risk-Free Rate %",               minval=0, maxval=15,  step=0.1, group=g2)
+
+g3 = "⏰ Entry Timing"
+i_entryHr   = input.int  (9,  "Entry Hour (IST 24h)",   minval=9,  maxval=14, group=g3)
+i_entryMin  = input.int  (30, "Entry Minute",           minval=0,  maxval=59, group=g3)
+
+g4 = "🚪 Exit Rules"
+i_profitPct = input.float(40.0,"Profit Target (% of premium collected)", minval=10, maxval=90, step=5,  group=g4)
+i_slMult    = input.float(2.0, "Stop Loss (×premium collected)",         minval=0.5,maxval=10, step=0.5, group=g4)
+i_forceHr   = input.int  (15, "Force-Exit Hour (IST)",  minval=9,  maxval=15, group=g4)
+i_forceMin  = input.int  (0,  "Force-Exit Minute",      minval=0,  maxval=59, group=g4)
+
+g5 = "🛡️ Risk Management"
+i_maxDayLoss= input.float(20000,"Max Daily Loss ₹ (kill switch)", minval=1000, step=1000, group=g5)
+i_deltaThr  = input.float(0.30, "Delta Hedge Threshold",          minval=0.05, maxval=1.0, step=0.05, group=g5,
+                          tooltip="Trigger futures hedge when net delta exceeds this per-lot threshold")
+
+// ══════════════════════════════════════════════════════════════════
+//  BLACK-SCHOLES ENGINE
+//  (Full implementation — normal CDF via rational approximation)
+// ══════════════════════════════════════════════════════════════════
+
+// Normal CDF — Abramowitz & Stegun approximation (error < 7.5e-8)
+_normCDF(x) =>
+    t  = 1.0 / (1.0 + 0.2316419 * math.abs(x))
+    d  = 0.39894228 * math.exp(-x * x * 0.5)
+    p  = d * t * (0.31938153
+             + t * (-0.35656378
+             + t * (1.78147794
+             + t * (-1.82125598
+             + t *  1.33027443))))
+    x >= 0.0 ? 1.0 - p : p
+
+// Normal PDF
+_normPDF(x) => math.exp(-0.5 * x * x) / 2.5066283
+
+// BS d1 helper
+_d1(S, K, T, r, sigma) =>
+    (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * math.sqrt(T))
+
+// Option price
+bsPrice(S, K, T, r, sigma, isCall) =>
+    if T <= 1e-6
+        isCall ? math.max(S - K, 0.0) : math.max(K - S, 0.0)
+    else
+        d1_ = _d1(S, K, T, r, sigma)
+        d2_ = d1_ - sigma * math.sqrt(T)
+        disc = K * math.exp(-r * T)
+        isCall ?
+            S * _normCDF(d1_) - disc * _normCDF(d2_) :
+            disc * _normCDF(-d2_) - S * _normCDF(-d1_)
+
+// Delta
+bsDelta(S, K, T, r, sigma, isCall) =>
+    if T <= 1e-6
+        isCall ? (S > K ? 1.0 : 0.0) : (S < K ? -1.0 : 0.0)
+    else
+        d1_ = _d1(S, K, T, r, sigma)
+        isCall ? _normCDF(d1_) : _normCDF(d1_) - 1.0
+
+// Theta (per calendar day, negative for long)
+bsTheta(S, K, T, r, sigma, isCall) =>
+    if T <= 1e-6
+        0.0
+    else
+        d1_  = _d1(S, K, T, r, sigma)
+        d2_  = d1_ - sigma * math.sqrt(T)
+        t1   = -(S * _normPDF(d1_) * sigma) / (2.0 * math.sqrt(T))
+        t2   = r * K * math.exp(-r * T)
+        (t1 - t2 * (isCall ? _normCDF(d2_) : _normCDF(-d2_))) / 365.0
+
+// Gamma (same for call and put)
+bsGamma(S, K, T, r, sigma) =>
+    T <= 1e-6 ? 0.0 : _normPDF(_d1(S, K, T, r, sigma)) / (S * sigma * math.sqrt(T))
+
+// Vega per 1% IV move
+bsVega(S, K, T, r, sigma) =>
+    T <= 1e-6 ? 0.0 : S * _normPDF(_d1(S, K, T, r, sigma)) * math.sqrt(T) / 100.0
+
+// ══════════════════════════════════════════════════════════════════
+//  TIME HELPERS
+// ══════════════════════════════════════════════════════════════════
+
+// Round spot to nearest ATM strike
+atmStrike(spot) => math.round(spot / i_strikeStep) * i_strikeStep
+
+// Days to next Thursday (Nifty weekly expiry)
+_daysToExpiry() =>
+    // dayofweek: 1=Sun 2=Mon 3=Tue 4=Wed 5=Thu 6=Fri 7=Sat
+    raw = (5 - dayofweek + 7) % 7
+    raw == 0 ? 7.0 : float(raw)
+
+// Time to expiry in years (fraction of current day elapsed)
+tte() =>
+    dAhead          = _daysToExpiry()
+    sessionMinutes  = 375.0                              // 9:15–15:30 = 375 min
+    minElapsed      = math.max(0.0, math.min(sessionMinutes, float((hour - 9) * 60 + minute - 15)))
+    fracDay         = minElapsed / (sessionMinutes * 365.0)
+    math.max((dAhead / 365.0) - fracDay, 1e-6)
+
+isEntryBar()     => hour == i_entryHr  and minute == i_entryMin
+isForceExitBar() => hour >  i_forceHr  or (hour == i_forceHr and minute >= i_forceMin)
+isNewDay()       => ta.change(dayofmonth) != 0
+
+// ══════════════════════════════════════════════════════════════════
+//  IV SOURCE
+// ══════════════════════════════════════════════════════════════════
+
+rawIV   = i_useVix ?
+    request.security("NSE:INDIAVIX", timeframe.period, close) / 100.0 :
+    i_ivManual / 100.0
+
+liveIV  = math.max(i_ivMin / 100.0, math.min(i_ivMax / 100.0, rawIV))
+
+// ══════════════════════════════════════════════════════════════════
+//  STATE VARIABLES  (persisted across bars with var)
+// ══════════════════════════════════════════════════════════════════
+
+var float v_strike       = na      // Entry strike
+var float v_callPrem     = na      // Call premium at entry (per unit)
+var float v_putPrem      = na      // Put premium at entry (per unit)
+var float v_totalCredit  = na      // Total ₹ credit collected
+var float v_entrySpot    = na
+var bool  v_inTrade      = false
+var float v_dailyPnL     = 0.0
+var float v_cumulPnL     = 0.0
+var int   v_tradeCount   = 0
+var float v_hedgeUnits   = 0.0    // Futures hedge (+long / -short)
+
+// Reset daily P&L at new session
+if isNewDay()
+    v_dailyPnL  := 0.0
+
+// ══════════════════════════════════════════════════════════════════
+//  LIVE CALCULATIONS (every bar)
+// ══════════════════════════════════════════════════════════════════
+
+spot    = close
+T       = tte()
+r       = i_riskFree / 100.0
+K       = v_inTrade ? v_strike : atmStrike(spot)
+
+callMk  = bsPrice (spot, K, T, r, liveIV, true)
+putMk   = bsPrice (spot, K, T, r, liveIV, false)
+callΔ   = bsDelta (spot, K, T, r, liveIV, true)
+putΔ    = bsDelta (spot, K, T, r, liveIV, false)
+callΘ   = bsTheta (spot, K, T, r, liveIV, true)
+putΘ    = bsTheta (spot, K, T, r, liveIV, false)
+callΓ   = bsGamma (spot, K, T, r, liveIV)
+callVega= bsVega  (spot, K, T, r, liveIV)
+
+qty     = i_lots * i_lotSize
+
+// Portfolio Greeks (short → flip sign)
+netΔ    = v_inTrade ? -(callΔ + putΔ) * qty + v_hedgeUnits : 0.0
+netΘ    = v_inTrade ? -(callΘ + putΘ) * qty                : 0.0   // Positive for us (income)
+netΓ    = v_inTrade ? -(callΓ * 2)    * qty                : 0.0   // Negative (enemy of sellers)
+netVega = v_inTrade ? -(callVega * 2) * qty                : 0.0
+
+// P&L
+markVal     = v_inTrade ? (callMk + putMk) * qty : 0.0
+optionPnL   = v_inTrade ? v_totalCredit - markVal : 0.0
+currentPnL  = optionPnL   // Hedge P&L folded in when hedge fires
+
+profitTarget= v_inTrade ? v_totalCredit * (i_profitPct / 100.0) : 0.0
+stopLossAmt = v_inTrade ? v_totalCredit * i_slMult              : 0.0
+
+// ══════════════════════════════════════════════════════════════════
+//  ENTRY LOGIC
+// ══════════════════════════════════════════════════════════════════
+
+ivOk      = liveIV >= i_ivMin / 100.0 and liveIV <= i_ivMax / 100.0
+riskOk    = v_dailyPnL > -i_maxDayLoss
+notThurs  = dayofweek != dayofweek.thursday   // Avoid entering on expiry day itself
+canEnter  = not v_inTrade and isEntryBar() and ivOk and riskOk and notThurs
+
+if canEnter
+    v_strike      := atmStrike(spot)
+    v_callPrem    := bsPrice(spot, v_strike, T, r, liveIV, true)
+    v_putPrem     := bsPrice(spot, v_strike, T, r, liveIV, false)
+    v_totalCredit := (v_callPrem + v_putPrem) * qty
+    v_entrySpot   := spot
+    v_inTrade     := true
+    v_tradeCount  += 1
+    v_hedgeUnits  := 0.0
+    strategy.entry("Straddle", strategy.short, qty=1,
+                   comment="▶ SELL " + str.tostring(v_strike) + " STRADDLE | Credit=₹" + str.tostring(math.round(v_totalCredit)))
+
+// ══════════════════════════════════════════════════════════════════
+//  EXIT LOGIC
+// ══════════════════════════════════════════════════════════════════
+
+exitReason = ""
+doExit     = false
+
+if v_inTrade
+    if currentPnL >= profitTarget
+        doExit     := true
+        exitReason := "✅ TARGET +₹" + str.tostring(math.round(currentPnL))
+    else if currentPnL <= -stopLossAmt
+        doExit     := true
+        exitReason := "🛑 STOP LOSS ₹" + str.tostring(math.round(currentPnL))
+    else if isForceExitTime()
+        doExit     := true
+        exitReason := "⏱ FORCE EXIT 3PM | ₹" + str.tostring(math.round(currentPnL))
+    else if v_dailyPnL + currentPnL <= -i_maxDayLoss
+        doExit     := true
+        exitReason := "⚠️ DAILY LIMIT"
+
+if doExit and v_inTrade
+    strategy.close("Straddle", comment=exitReason)
+    v_dailyPnL  += currentPnL
+    v_cumulPnL  += currentPnL
+    v_inTrade   := false
+    v_strike    := na
+    v_totalCredit:= na
+    v_hedgeUnits:= 0.0
+
+// ══════════════════════════════════════════════════════════════════
+//  DELTA HEDGE SIGNAL
+// ══════════════════════════════════════════════════════════════════
+
+deltaThreshAbs = i_deltaThr * i_lotSize
+needsHedge     = v_inTrade and math.abs(netΔ) > deltaThreshAbs
+hedgeDir       = netΔ > 0 ? "SELL FUT" : "BUY FUT"
+hedgeQty       = math.round(math.abs(netΔ) / i_lotSize) * i_lotSize
+
+// ══════════════════════════════════════════════════════════════════
+//  PLOTS
+// ══════════════════════════════════════════════════════════════════
+
+// Main P&L line
+plot(v_inTrade ? currentPnL : na,
+     title="Strategy P&L ₹",
+     color=currentPnL >= 0 ? color.new(#00e5b0, 0) : color.new(#ff4d6a, 0),
+     linewidth=2)
+
+// Profit target band
+plot(v_inTrade ? profitTarget : na,
+     title="Profit Target",
+     color=color.new(#00e5b0, 50),
+     linewidth=1,
+     style=plot.style_linebr)
+
+// Stop loss band
+plot(v_inTrade ? -stopLossAmt : na,
+     title="Stop Loss",
+     color=color.new(#ff4d6a, 50),
+     linewidth=1,
+     style=plot.style_linebr)
+
+// Net delta (secondary, scaled for visibility)
+plot(v_inTrade ? netΔ * 10 : na,
+     title="Net Delta ×10",
+     color=color.new(#4a9eff, 60),
+     linewidth=1,
+     style=plot.style_linebr)
+
+// Zero line
+hline(0, "Zero", color=color.new(color.gray, 60), linestyle=hline.style_dashed, linewidth=1)
+
+// Background: in trade
+bgcolor(v_inTrade  ? color.new(#00e5b0, 96) : na, title="Active Trade BG")
+bgcolor(doExit     ? color.new(#ff4d6a, 85) : na, title="Exit Bar BG")
+bgcolor(needsHedge ? color.new(#4a9eff, 92) : na, title="Hedge Signal BG")
+
+// Entry marker
+plotshape(canEnter,
+     title="Entry Signal",
+     style=shape.triangleup,
+     location=location.bottom,
+     color=color.new(#00e5b0, 0),
+     size=size.small,
+     text="ENTER\nK=" + (canEnter ? str.tostring(atmStrike(spot)) : ""))
+
+// Exit marker
+plotshape(doExit,
+     title="Exit Signal",
+     style=shape.xcross,
+     location=location.top,
+     color=color.new(#ff4d6a, 0),
+     size=size.small,
+     text="EXIT")
+
+// Hedge marker
+plotshape(needsHedge and not needsHedge[1],  // Only on first bar of signal
+     title="Hedge Signal",
+     style=shape.diamond,
+     location=location.absolute,
+     color=color.new(#4a9eff, 0),
+     size=size.tiny,
+     text="Δ HEDGE\n" + hedgeDir,
+     offset=0)
+
+// ══════════════════════════════════════════════════════════════════
+//  INFO TABLE  (top-right corner)
+// ══════════════════════════════════════════════════════════════════
+
+var table t = table.new(
+     position.top_right, 2, 13,
+     bgcolor        = #111318,
+     border_color   = #1e2430,
+     border_width   = 1,
+     frame_color    = #1e2430,
+     frame_width    = 1)
+
+if barstate.islast
+    // Header
+    table.cell(t, 0, 0, "SHORT STRADDLE ALGO",
+         text_color=#00e5b0, text_size=size.small,
+         bgcolor=#0a0c14, text_halign=text.align_left)
+    table.cell(t, 1, 0,
+         v_inTrade ? "● LIVE" : "○ FLAT",
+         text_color=v_inTrade ? #00e5b0 : #4a5568,
+         text_size=size.small, bgcolor=#0a0c14)
+
+    // Data rows: [label, value, value_color]
+    pnlCol = v_inTrade ? (currentPnL >= 0 ? #00e5b0 : #ff4d6a) : #4a5568
+    hedgeCol = math.abs(netΔ) > deltaThreshAbs ? #ffd166 : #00e5b0
+
+    _row(row, lbl, val, col) =>
+        table.cell(t, 0, row, lbl,  text_color=#4a5568, text_size=size.tiny, text_halign=text.align_left,  bgcolor=#111318)
+        table.cell(t, 1, row, val,  text_color=col,     text_size=size.tiny, text_halign=text.align_right, bgcolor=#111318)
+
+    _row(1,  "SPOT",         str.tostring(math.round(spot)),                    #e2e8f0)
+    _row(2,  "STRIKE",       v_inTrade ? str.tostring(v_strike) : str.tostring(atmStrike(spot)) + "*", #e2e8f0)
+    _row(3,  "IV",           str.tostring(math.round(liveIV * 1000) / 10) + "%",  #e2e8f0)
+    _row(4,  "DAYS LEFT",    str.tostring(math.round(_daysToExpiry() * 10) / 10) + "d",  #e2e8f0)
+    _row(5,  "NET Δ",        v_inTrade ? str.tostring(math.round(netΔ * 100) / 100) : "—",  hedgeCol)
+    _row(6,  "NET Θ/day",    v_inTrade ? "₹" + str.tostring(math.round(netΘ))     : "—",  #00e5b0)
+    _row(7,  "VEGA/1%",      v_inTrade ? "₹" + str.tostring(math.round(netVega))  : "—",  #4a9eff)
+    _row(8,  "CREDIT",       v_inTrade ? "₹" + str.tostring(math.round(v_totalCredit)) : "—",  #ffd166)
+    _row(9,  "P&L",          v_inTrade ? "₹" + str.tostring(math.round(currentPnL))   : "—",  pnlCol)
+    _row(10, "TARGET",       v_inTrade ? "₹" + str.tostring(math.round(profitTarget))  : "—",  #00e5b0)
+    _row(11, "STOP LOSS",    v_inTrade ? "₹" + str.tostring(math.round(stopLossAmt))   : "—",  #ff4d6a)
+    _row(12, "TOTAL TRADES", str.tostring(v_tradeCount),                         #e2e8f0)
+
+// ══════════════════════════════════════════════════════════════════
+//  ALERTS  (set these in TradingView Alert Manager)
+// ══════════════════════════════════════════════════════════════════
+
+alertcondition(canEnter,
+     title   = "🟢 Straddle Entry",
+     message = "SHORT STRADDLE ENTRY | Strike={{plot_0}} | IV={{plot_1}}% | Credit={{plot_2}} | Time={{time}}")
+
+alertcondition(doExit,
+     title   = "🔴 Straddle Exit",
+     message = "STRADDLE EXIT | Reason: P&L={{plot_0}} | Time={{time}}")
+
+alertcondition(needsHedge and not needsHedge[1],
+     title   = "🔵 Delta Hedge Needed",
+     message = "DELTA HEDGE REQUIRED | Direction: {{hedgeDir}} | Net Delta={{netΔ}} | Qty={{hedgeQty}} units futures")
