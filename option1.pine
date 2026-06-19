@@ -1,394 +1,873 @@
-// ╔══════════════════════════════════════════════════════════════════╗
-// ║   DELTA-NEUTRAL SHORT STRADDLE — NIFTY WEEKLY                   ║
-// ║   Pine Script v5 | Full Strategy with Backtest + Alerts          ║
-// ║                                                                  ║
-// ║   HOW TO USE                                                     ║
-// ║   1. Open TradingView → Pine Script Editor (bottom panel)        ║
-// ║   2. Paste this entire script                                    ║
-// ║   3. Click "Add to chart"                                        ║
-// ║   4. Set chart to: NSE:NIFTY or NIFTY50 | Timeframe: 5m or 15m  ║
-// ║   5. Open Strategy Tester tab to see backtest results            ║
-// ║   6. Set alerts on the 3 alertconditions at the bottom           ║
-// ╚══════════════════════════════════════════════════════════════════╝
+// ╔══════════════════════════════════════════════════════════════════════╗
+// ║   MTF OPTION STRATEGY + OI CHAIN + BLACK-SCHOLES PROFIT CALCULATOR    ║
+// ║   Version : 3.0  |  Pine Script v6                                    ║
+// ║   Corrected from v2.0 review — see CHANGELOG at bottom of file        ║
+// ╚══════════════════════════════════════════════════════════════════════╝
+//@version=6
+indicator("MTF Option + OI Chain [Black-Scholes CE/PE Calculator] v3.0", overlay=true, max_labels_count=500, max_lines_count=200)
 
-//@version=5
-strategy(
-     title              = "Delta-Neutral Short Straddle | Nifty Weekly",
-     overlay            = false,
-     initial_capital    = 500000,
-     currency           = currency.INR,
-     default_qty_type   = strategy.fixed,
-     default_qty_value  = 1,
-     commission_type    = strategy.commission.cash_per_order,
-     commission_value   = 20,
-     slippage           = 5,
-     process_orders_on_close = true
-)
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 1 ▸ INPUTS
+// ═══════════════════════════════════════════════════════════════════════
 
-// ══════════════════════════════════════════════════════════════════
-//  INPUTS
-// ══════════════════════════════════════════════════════════════════
+// ── Multi-TimeFrame ──────────────────────────────────────────────────
+tf1 = input.timeframe("5",  "TF 1 – Fast",   group="📊 Multi TimeFrame")
+tf2 = input.timeframe("15", "TF 2 – Medium", group="📊 Multi TimeFrame")
+tf3 = input.timeframe("30", "TF 3 – Slow",   group="📊 Multi TimeFrame")
 
-g1 = "⚙️ Position Size"
-i_lots      = input.int  (2,    "Number of Lots",           minval=1, maxval=20,  group=g1)
-i_lotSize   = input.int  (25,   "Lot Size (Nifty=25)",      minval=1,             group=g1)
-i_strikeStep= input.int  (50,   "Strike Step (Nifty=50)",   minval=10,            group=g1)
+// ── EMA ─────────────────────────────────────────────────────────────
+emaFast  = input.int(9,  "EMA Fast",  minval=1, group="📈 EMA Settings")
+emaSlow  = input.int(21, "EMA Slow",  minval=1, group="📈 EMA Settings")
+emaTrend = input.int(50, "EMA Trend", minval=1, group="📈 EMA Settings")
 
-g2 = "📊 Volatility"
-i_useVix    = input.bool (false,"Use India VIX as IV source",                     group=g2,
-                          tooltip="Enable to pull live VIX from NSE:INDIAVIX. Disable to use manual IV input.")
-i_ivManual  = input.float(14.0, "Manual IV % (if VIX disabled)", minval=1, maxval=100, step=0.5, group=g2)
-i_ivMin     = input.float(10.0, "Min IV% allowed for entry",      minval=1, maxval=50,  step=0.5, group=g2)
-i_ivMax     = input.float(28.0, "Max IV% allowed for entry",      minval=1, maxval=100, step=0.5, group=g2)
-i_riskFree  = input.float(6.5,  "Risk-Free Rate %",               minval=0, maxval=15,  step=0.1, group=g2)
+// ── RSI ─────────────────────────────────────────────────────────────
+rsiLen  = input.int(14, "RSI Length",     minval=1,  group="📉 RSI")
+rsiBull = input.int(55, "RSI Bull Level", minval=50, group="📉 RSI")
+rsiBear = input.int(45, "RSI Bear Level", maxval=50, group="📉 RSI")
 
-g3 = "⏰ Entry Timing"
-i_entryHr   = input.int  (9,  "Entry Hour (IST 24h)",   minval=9,  maxval=14, group=g3)
-i_entryMin  = input.int  (30, "Entry Minute",           minval=0,  maxval=59, group=g3)
+// ── Volume ──────────────────────────────────────────────────────────
+useVol  = input.bool(true,  "Use Volume Filter",  group="📦 Volume")
+volLen  = input.int(20,     "Volume MA Length",   group="📦 Volume")
+volMult = input.float(1.2,  "Volume Multiplier",  group="📦 Volume", step=0.1)
 
-g4 = "🚪 Exit Rules"
-i_profitPct = input.float(40.0,"Profit Target (% of premium collected)", minval=10, maxval=90, step=5,  group=g4)
-i_slMult    = input.float(2.0, "Stop Loss (×premium collected)",         minval=0.5,maxval=10, step=0.5, group=g4)
-i_forceHr   = input.int  (15, "Force-Exit Hour (IST)",  minval=9,  maxval=15, group=g4)
-i_forceMin  = input.int  (0,  "Force-Exit Minute",      minval=0,  maxval=59, group=g4)
+// ── Filters ─────────────────────────────────────────────────────────
+useVWAP    = input.bool(true, "Use VWAP Filter",    group="🔍 Filters")
+useSession = input.bool(true, "Use Session Filter", group="🔍 Filters")
+sessionStr = input.session("0920-1500", "Trading Session (IST)", group="🔍 Filters")
 
-g5 = "🛡️ Risk Management"
-i_maxDayLoss= input.float(20000,"Max Daily Loss ₹ (kill switch)", minval=1000, step=1000, group=g5)
-i_deltaThr  = input.float(0.30, "Delta Hedge Threshold",          minval=0.05, maxval=1.0, step=0.05, group=g5,
-                          tooltip="Trigger futures hedge when net delta exceeds this per-lot threshold")
+// ── Risk Management (UNDERLYING stop/target — see disclaimer below) ──
+atrLen  = input.int(14,   "ATR Length",              group="⚠️ Risk Management")
+slMult  = input.float(1.0, "SL  – ATR Multiplier",  group="⚠️ Risk Management", step=0.1)
+rrRatio = input.float(3.0, "Target RR (1 : X)",     group="⚠️ Risk Management", step=0.5)
+// NOTE: These SL/TP levels are computed on the UNDERLYING price only.
+// This indicator does NOT place real orders. Nothing here enforces risk
+// management automatically — treat these as reference levels only.
 
-// ══════════════════════════════════════════════════════════════════
-//  BLACK-SCHOLES ENGINE
-//  (Full implementation — normal CDF via rational approximation)
-// ══════════════════════════════════════════════════════════════════
+// ── OI Chain & Strike Settings ───────────────────────────────────────
+// Lot sizes are revised periodically by NSE/SEBI. Defaults below reflect
+// the Jan-2026 revision (Nifty 50→65, Bank Nifty 35→30). VERIFY against
+// the current NSE circular before using this for live position sizing —
+// do not trust this default blindly.
+lotSize     = input.int(65,   "Lot Size — VERIFY current NSE value before live use", group="🔗 OI Chain & Options")
+strikeGap   = input.int(50,   "Strike Gap (Nifty≈50, BankNifty≈100 — adjust per instrument)", group="🔗 OI Chain & Options")
+showOITable = input.bool(true, "Show OI Chain Table",                 group="🔗 OI Chain & Options")
+showMaxPain = input.bool(true, "Show Max-Pain-Style Reference Line",  group="🔗 OI Chain & Options")
 
-// Normal CDF — Abramowitz & Stegun approximation (error < 7.5e-8)
-_normCDF(x) =>
-    t  = 1.0 / (1.0 + 0.2316419 * math.abs(x))
-    d  = 0.39894228 * math.exp(-x * x * 0.5)
-    p  = d * t * (0.31938153
-             + t * (-0.35656378
-             + t * (1.78147794
-             + t * (-1.82125598
-             + t *  1.33027443))))
-    x >= 0.0 ? 1.0 - p : p
+// ── Black-Scholes Pricing Engine ─────────────────────────────────────
+// Real option premiums/Greeks require Implied Volatility and Days-to-Expiry,
+// NOT the underlying's ATR. Enter live IV from your broker's option chain.
+bsIV   = input.float(15.0, "Implied Volatility (%) — from your option chain, not auto-derived", minval=1.0, maxval=300.0, step=0.5, group="📐 Black-Scholes Pricing")
+bsDTE  = input.int(1, "Days to Expiry (calendar days)", minval=0, maxval=365, group="📐 Black-Scholes Pricing")
+bsRate = input.float(6.5, "Risk-Free Rate (%) — approx T-Bill/Repo rate", minval=0.0, maxval=20.0, step=0.25, group="📐 Black-Scholes Pricing")
 
-// Normal PDF
-_normPDF(x) => math.exp(-0.5 * x * x) / 2.5066283
+// ── Display ─────────────────────────────────────────────────────────
+showLabels = input.bool(true, "Show Entry Labels",    group="🎨 Display")
+showLines  = input.bool(true, "Show SL / TP Lines",  group="🎨 Display")
+showBG     = input.bool(true, "Show Trend BG Color", group="🎨 Display")
 
-// BS d1 helper
-_d1(S, K, T, r, sigma) =>
-    (math.log(S / K) + (r + 0.5 * sigma * sigma) * T) / (sigma * math.sqrt(T))
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 1B ▸ INPUT VALIDATION
+// ═══════════════════════════════════════════════════════════════════════
+// Fails loudly instead of silently producing nonsense signals.
+if emaFast >= emaSlow
+    runtime.error("Input Error: EMA Fast must be strictly less than EMA Slow.")
+if emaSlow >= emaTrend
+    runtime.error("Input Error: EMA Slow must be strictly less than EMA Trend.")
+if rsiBear >= rsiBull
+    runtime.error("Input Error: RSI Bear Level must be strictly less than RSI Bull Level.")
 
-// Option price
-bsPrice(S, K, T, r, sigma, isCall) =>
-    if T <= 1e-6
-        isCall ? math.max(S - K, 0.0) : math.max(K - S, 0.0)
-    else
-        d1_ = _d1(S, K, T, r, sigma)
-        d2_ = d1_ - sigma * math.sqrt(T)
-        disc = K * math.exp(-r * T)
-        isCall ?
-            S * _normCDF(d1_) - disc * _normCDF(d2_) :
-            disc * _normCDF(-d2_) - S * _normCDF(-d1_)
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 2 ▸ CORE INDICATORS (Current TF)
+// ═══════════════════════════════════════════════════════════════════════
 
-// Delta
-bsDelta(S, K, T, r, sigma, isCall) =>
-    if T <= 1e-6
-        isCall ? (S > K ? 1.0 : 0.0) : (S < K ? -1.0 : 0.0)
-    else
-        d1_ = _d1(S, K, T, r, sigma)
-        isCall ? _normCDF(d1_) : _normCDF(d1_) - 1.0
+emaF    = ta.ema(close, emaFast)
+emaS    = ta.ema(close, emaSlow)
+emaT    = ta.ema(close, emaTrend)
+rsi     = ta.rsi(close, rsiLen)
+atr     = ta.atr(atrLen)
+volMA   = ta.sma(volume, volLen)
+vwapVal = ta.vwap(hlc3)
 
-// Theta (per calendar day, negative for long)
-bsTheta(S, K, T, r, sigma, isCall) =>
-    if T <= 1e-6
-        0.0
-    else
-        d1_  = _d1(S, K, T, r, sigma)
-        d2_  = d1_ - sigma * math.sqrt(T)
-        t1   = -(S * _normPDF(d1_) * sigma) / (2.0 * math.sqrt(T))
-        t2   = r * K * math.exp(-r * T)
-        (t1 - t2 * (isCall ? _normCDF(d2_) : _normCDF(-d2_))) / 365.0
+// Symbol-type awareness — spot indices (e.g. NSE:NIFTY) report ZERO volume
+// on TradingView. A volume filter against a constant zero will permanently
+// block every signal unless this is detected and bypassed.
+isIndexSym  = syminfo.type == "index"
+hasVolData  = volMA > 0
 
-// Gamma (same for call and put)
-bsGamma(S, K, T, r, sigma) =>
-    T <= 1e-6 ? 0.0 : _normPDF(_d1(S, K, T, r, sigma)) / (S * sigma * math.sqrt(T))
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 3 ▸ MTF SIGNAL FUNCTION (No-Repaint)
+// ═══════════════════════════════════════════════════════════════════════
 
-// Vega per 1% IV move
-bsVega(S, K, T, r, sigma) =>
-    T <= 1e-6 ? 0.0 : S * _normPDF(_d1(S, K, T, r, sigma)) * math.sqrt(T) / 100.0
+getSignal(tf) =>
+    ef = request.security(syminfo.tickerid, tf, ta.ema(close, emaFast),  lookahead=barmerge.lookahead_off)
+    es = request.security(syminfo.tickerid, tf, ta.ema(close, emaSlow),  lookahead=barmerge.lookahead_off)
+    et = request.security(syminfo.tickerid, tf, ta.ema(close, emaTrend), lookahead=barmerge.lookahead_off)
+    cl = request.security(syminfo.tickerid, tf, close,                   lookahead=barmerge.lookahead_off)
+    rs = request.security(syminfo.tickerid, tf, ta.rsi(close, rsiLen),   lookahead=barmerge.lookahead_off)
+    vl = request.security(syminfo.tickerid, tf, volume,                  lookahead=barmerge.lookahead_off)
+    va = request.security(syminfo.tickerid, tf, ta.sma(volume, volLen),  lookahead=barmerge.lookahead_off)
 
-// ══════════════════════════════════════════════════════════════════
-//  TIME HELPERS
-// ══════════════════════════════════════════════════════════════════
+    volPass = not useVol or isIndexSym or vl > va * volMult
+    bull = ef > es and es > et and cl > et and rs > rsiBull and volPass
+    bear = ef < es and es < et and cl < et and rs < rsiBear and volPass
+    [bull, bear]
 
-// Round spot to nearest ATM strike
-atmStrike(spot) => math.round(spot / i_strikeStep) * i_strikeStep
+[b1, s1] = getSignal(tf1)
+[b2, s2] = getSignal(tf2)
+[b3, s3] = getSignal(tf3)
 
-// Days to next Thursday (Nifty weekly expiry)
-_daysToExpiry() =>
-    // dayofweek: 1=Sun 2=Mon 3=Tue 4=Wed 5=Thu 6=Fri 7=Sat
-    raw = (5 - dayofweek + 7) % 7
-    raw == 0 ? 7.0 : float(raw)
+bullCount = (b1 ? 1 : 0) + (b2 ? 1 : 0) + (b3 ? 1 : 0)
+bearCount = (s1 ? 1 : 0) + (s2 ? 1 : 0) + (s3 ? 1 : 0)
 
-// Time to expiry in years (fraction of current day elapsed)
-tte() =>
-    dAhead          = _daysToExpiry()
-    sessionMinutes  = 375.0                              // 9:15–15:30 = 375 min
-    minElapsed      = math.max(0.0, math.min(sessionMinutes, float((hour - 9) * 60 + minute - 15)))
-    fracDay         = minElapsed / (sessionMinutes * 365.0)
-    math.max((dAhead / 365.0) - fracDay, 1e-6)
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 4 ▸ SINGLE-TF CONDITIONS (EMA Stack + Pullback + Crossover)
+// ═══════════════════════════════════════════════════════════════════════
 
-isEntryBar()     => hour == i_entryHr  and minute == i_entryMin
-isForceExitBar() => hour >  i_forceHr  or (hour == i_forceHr and minute >= i_forceMin)
-isNewDay()       => ta.change(dayofmonth) != 0
+bullStack = emaF > emaS and emaS > emaT
+bearStack = emaF < emaS and emaS < emaT
 
-// ══════════════════════════════════════════════════════════════════
-//  IV SOURCE
-// ══════════════════════════════════════════════════════════════════
+priceBull = close > emaF
+priceBear = close < emaF
 
-rawIV   = i_useVix ?
-    request.security("NSE:INDIAVIX", timeframe.period, close) / 100.0 :
-    i_ivManual / 100.0
+rsiBullOK  = rsi > rsiBull
+rsiBearOK  = rsi < rsiBear
 
-liveIV  = math.max(i_ivMin / 100.0, math.min(i_ivMax / 100.0, rawIV))
+volOK      = not useVol or isIndexSym or volume > volMA * volMult
+vwapBullOK = not useVWAP or close > vwapVal
+vwapBearOK = not useVWAP or close < vwapVal
 
-// ══════════════════════════════════════════════════════════════════
-//  STATE VARIABLES  (persisted across bars with var)
-// ══════════════════════════════════════════════════════════════════
+inSession  = not useSession or not na(time(timeframe.period, sessionStr))
 
-var float v_strike       = na      // Entry strike
-var float v_callPrem     = na      // Call premium at entry (per unit)
-var float v_putPrem      = na      // Put premium at entry (per unit)
-var float v_totalCredit  = na      // Total ₹ credit collected
-var float v_entrySpot    = na
-var bool  v_inTrade      = false
-var float v_dailyPnL     = 0.0
-var float v_cumulPnL     = 0.0
-var int   v_tradeCount   = 0
-var float v_hedgeUnits   = 0.0    // Futures hedge (+long / -short)
+crossUp    = ta.crossover(emaF, emaS)
+crossDown  = ta.crossunder(emaF, emaS)
 
-// Reset daily P&L at new session
-if isNewDay()
-    v_dailyPnL  := 0.0
+pullbackBull = bullStack and low  <= emaF * 1.001 and close > open and close > emaF
+pullbackBear = bearStack and high >= emaF * 0.999 and close < open and close < emaF
 
-// ══════════════════════════════════════════════════════════════════
-//  LIVE CALCULATIONS (every bar)
-// ══════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 5 ▸ COMBINED SIGNAL LOGIC (MTF + Single TF Confluence)
+// ═══════════════════════════════════════════════════════════════════════
+// NOTE ON FILTER OVERLAP: bullStack / rsiBullOK / vwapBullOK / volume-spike
+// are all trend-direction proxies and are correlated, not independent
+// confirmations. This is disclosed here rather than hidden — treat the
+// "confluence" as one strong trend filter, not four independent votes.
 
-spot    = close
-T       = tte()
-r       = i_riskFree / 100.0
-K       = v_inTrade ? v_strike : atmStrike(spot)
+stfBull = bullStack and priceBull and rsiBullOK and volOK and vwapBullOK and inSession and (crossUp or pullbackBull)
+stfBear = bearStack and priceBear and rsiBearOK and volOK and vwapBearOK and inSession and (crossDown or pullbackBear)
 
-callMk  = bsPrice (spot, K, T, r, liveIV, true)
-putMk   = bsPrice (spot, K, T, r, liveIV, false)
-callΔ   = bsDelta (spot, K, T, r, liveIV, true)
-putΔ    = bsDelta (spot, K, T, r, liveIV, false)
-callΘ   = bsTheta (spot, K, T, r, liveIV, true)
-putΘ    = bsTheta (spot, K, T, r, liveIV, false)
-callΓ   = bsGamma (spot, K, T, r, liveIV)
-callVega= bsVega  (spot, K, T, r, liveIV)
+mtfBull = bullCount >= 2
+mtfBear = bearCount >= 2
 
-qty     = i_lots * i_lotSize
+callSignal = mtfBull and stfBull
+putSignal  = mtfBear and stfBear
 
-// Portfolio Greeks (short → flip sign)
-netΔ    = v_inTrade ? -(callΔ + putΔ) * qty + v_hedgeUnits : 0.0
-netΘ    = v_inTrade ? -(callΘ + putΘ) * qty                : 0.0   // Positive for us (income)
-netΓ    = v_inTrade ? -(callΓ * 2)    * qty                : 0.0   // Negative (enemy of sellers)
-netVega = v_inTrade ? -(callVega * 2) * qty                : 0.0
+var int lastSig = 0
+// barConfirmed gates signal firing to CLOSED bars only — prevents an alert
+// firing on a signal state that flickers and reverses before the bar closes
+// (real-time intrabar values for volume/RSI/EMA are not final until close).
+barConfirmed = barstate.isconfirmed
 
-// P&L
-markVal     = v_inTrade ? (callMk + putMk) * qty : 0.0
-optionPnL   = v_inTrade ? v_totalCredit - markVal : 0.0
-currentPnL  = optionPnL   // Hedge P&L folded in when hedge fires
+buyCE = callSignal and lastSig != 1 and barConfirmed
+buyPE = putSignal  and lastSig != -1 and barConfirmed
+if buyCE
+    lastSig := 1
+if buyPE
+    lastSig := -1
 
-profitTarget= v_inTrade ? v_totalCredit * (i_profitPct / 100.0) : 0.0
-stopLossAmt = v_inTrade ? v_totalCredit * i_slMult              : 0.0
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 6 ▸ UNDERLYING SL / TP (reference levels only — not auto-executed)
+// ═══════════════════════════════════════════════════════════════════════
 
-// ══════════════════════════════════════════════════════════════════
-//  ENTRY LOGIC
-// ══════════════════════════════════════════════════════════════════
+tpMult = slMult * rrRatio
 
-ivOk      = liveIV >= i_ivMin / 100.0 and liveIV <= i_ivMax / 100.0
-riskOk    = v_dailyPnL > -i_maxDayLoss
-notThurs  = dayofweek != dayofweek.thursday   // Avoid entering on expiry day itself
-canEnter  = not v_inTrade and isEntryBar() and ivOk and riskOk and notThurs
+ceSL = close - atr * slMult
+ceTP = close + atr * tpMult
+peSL = close + atr * slMult
+peTP = close - atr * tpMult
 
-if canEnter
-    v_strike      := atmStrike(spot)
-    v_callPrem    := bsPrice(spot, v_strike, T, r, liveIV, true)
-    v_putPrem     := bsPrice(spot, v_strike, T, r, liveIV, false)
-    v_totalCredit := (v_callPrem + v_putPrem) * qty
-    v_entrySpot   := spot
-    v_inTrade     := true
-    v_tradeCount  += 1
-    v_hedgeUnits  := 0.0
-    strategy.entry("Straddle", strategy.short, qty=1,
-                   comment="▶ SELL " + str.tostring(v_strike) + " STRADDLE | Credit=₹" + str.tostring(math.round(v_totalCredit)))
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 7 ▸ STRIKE GRID
+// ═══════════════════════════════════════════════════════════════════════
 
-// ══════════════════════════════════════════════════════════════════
-//  EXIT LOGIC
-// ══════════════════════════════════════════════════════════════════
+atmStrike = math.round(close / strikeGap) * strikeGap
 
-exitReason = ""
-doExit     = false
+// Five strike levels, descending. At every level there is BOTH a call and
+// a put — the "ITM/OTM" label simply depends which side you're looking
+// from (a strike above spot is OTM for a call and ITM for a put, etc).
+rowStrike1 = float(atmStrike + strikeGap * 2)   // CE: OTM2 | PE: ITM2
+rowStrike2 = float(atmStrike + strikeGap)       // CE: OTM1 | PE: ITM1
+rowStrike3 = float(atmStrike)                   // ATM
+rowStrike4 = float(atmStrike - strikeGap)       // CE: ITM1 | PE: OTM1
+rowStrike5 = float(atmStrike - strikeGap * 2)   // CE: ITM2 | PE: OTM2
 
-if v_inTrade
-    if currentPnL >= profitTarget
-        doExit     := true
-        exitReason := "✅ TARGET +₹" + str.tostring(math.round(currentPnL))
-    else if currentPnL <= -stopLossAmt
-        doExit     := true
-        exitReason := "🛑 STOP LOSS ₹" + str.tostring(math.round(currentPnL))
-    else if isForceExitTime()
-        doExit     := true
-        exitReason := "⏱ FORCE EXIT 3PM | ₹" + str.tostring(math.round(currentPnL))
-    else if v_dailyPnL + currentPnL <= -i_maxDayLoss
-        doExit     := true
-        exitReason := "⚠️ DAILY LIMIT"
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 8 ▸ BLACK-SCHOLES PRICING ENGINE
+// ═══════════════════════════════════════════════════════════════════════
+// Replaces the v2.0 "ATR × constant" premium proxy. ATR measures realized
+// price range of the underlying in POINTS — it is not Implied Volatility,
+// which is a forward-looking, annualized, percentage measure used by
+// actual option pricing models. Conflating the two was the single biggest
+// quant error in v2.0. This engine uses user-supplied IV + DTE instead.
 
-if doExit and v_inTrade
-    strategy.close("Straddle", comment=exitReason)
-    v_dailyPnL  += currentPnL
-    v_cumulPnL  += currentPnL
-    v_inTrade   := false
-    v_strike    := na
-    v_totalCredit:= na
-    v_hedgeUnits:= 0.0
+bs_sigma = bsIV / 100.0
+bs_r     = bsRate / 100.0
+bs_T     = math.max(bsDTE, 0.0001) / 365.0   // floor avoids div-by-zero on expiry day
 
-// ══════════════════════════════════════════════════════════════════
-//  DELTA HEDGE SIGNAL
-// ══════════════════════════════════════════════════════════════════
+bs_normPDF(x) =>
+    (1.0 / math.sqrt(2.0 * math.pi)) * math.exp(-(x * x) / 2.0)
 
-deltaThreshAbs = i_deltaThr * i_lotSize
-needsHedge     = v_inTrade and math.abs(netΔ) > deltaThreshAbs
-hedgeDir       = netΔ > 0 ? "SELL FUT" : "BUY FUT"
-hedgeQty       = math.round(math.abs(netΔ) / i_lotSize) * i_lotSize
+bs_normCDF(x) =>
+    a1 = 0.254829592
+    a2 = -0.284496736
+    a3 = 1.421413741
+    a4 = -1.453152027
+    a5 = 1.061405429
+    p  = 0.3275911
+    sgn = x < 0 ? -1.0 : 1.0
+    xa  = math.abs(x) / math.sqrt(2.0)
+    t   = 1.0 / (1.0 + p * xa)
+    y   = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * math.exp(-xa * xa)
+    0.5 * (1.0 + sgn * y)
 
-// ══════════════════════════════════════════════════════════════════
-//  PLOTS
-// ══════════════════════════════════════════════════════════════════
+bs_d1(S, K, T, r, sig) =>
+    (math.log(S / K) + (r + sig * sig / 2.0) * T) / (sig * math.sqrt(T))
 
-// Main P&L line
-plot(v_inTrade ? currentPnL : na,
-     title="Strategy P&L ₹",
-     color=currentPnL >= 0 ? color.new(#00e5b0, 0) : color.new(#ff4d6a, 0),
-     linewidth=2)
+bs_d2(d1, sig, T) =>
+    d1 - sig * math.sqrt(T)
 
-// Profit target band
-plot(v_inTrade ? profitTarget : na,
-     title="Profit Target",
-     color=color.new(#00e5b0, 50),
-     linewidth=1,
-     style=plot.style_linebr)
+bs_call(S, K, T, r, sig) =>
+    d1 = bs_d1(S, K, T, r, sig)
+    d2 = bs_d2(d1, sig, T)
+    S * bs_normCDF(d1) - K * math.exp(-r * T) * bs_normCDF(d2)
 
-// Stop loss band
-plot(v_inTrade ? -stopLossAmt : na,
-     title="Stop Loss",
-     color=color.new(#ff4d6a, 50),
-     linewidth=1,
-     style=plot.style_linebr)
+bs_put(S, K, T, r, sig) =>
+    d1 = bs_d1(S, K, T, r, sig)
+    d2 = bs_d2(d1, sig, T)
+    K * math.exp(-r * T) * bs_normCDF(-d2) - S * bs_normCDF(-d1)
 
-// Net delta (secondary, scaled for visibility)
-plot(v_inTrade ? netΔ * 10 : na,
-     title="Net Delta ×10",
-     color=color.new(#4a9eff, 60),
-     linewidth=1,
-     style=plot.style_linebr)
+bs_callDelta(S, K, T, r, sig) =>
+    bs_normCDF(bs_d1(S, K, T, r, sig))
 
-// Zero line
-hline(0, "Zero", color=color.new(color.gray, 60), linestyle=hline.style_dashed, linewidth=1)
+bs_putDelta(S, K, T, r, sig) =>
+    bs_normCDF(bs_d1(S, K, T, r, sig)) - 1.0   // correctly negative, unlike v2.0's static positive constant
 
-// Background: in trade
-bgcolor(v_inTrade  ? color.new(#00e5b0, 96) : na, title="Active Trade BG")
-bgcolor(doExit     ? color.new(#ff4d6a, 85) : na, title="Exit Bar BG")
-bgcolor(needsHedge ? color.new(#4a9eff, 92) : na, title="Hedge Signal BG")
+bs_gamma(S, K, T, r, sig) =>
+    bs_normPDF(bs_d1(S, K, T, r, sig)) / (S * sig * math.sqrt(T))
 
-// Entry marker
-plotshape(canEnter,
-     title="Entry Signal",
-     style=shape.triangleup,
-     location=location.bottom,
-     color=color.new(#00e5b0, 0),
-     size=size.small,
-     text="ENTER\nK=" + (canEnter ? str.tostring(atmStrike(spot)) : ""))
+bs_callTheta(S, K, T, r, sig) =>
+    d1 = bs_d1(S, K, T, r, sig)
+    d2 = bs_d2(d1, sig, T)
+    (-(S * bs_normPDF(d1) * sig) / (2.0 * math.sqrt(T)) - r * K * math.exp(-r * T) * bs_normCDF(d2)) / 365.0
 
-// Exit marker
-plotshape(doExit,
-     title="Exit Signal",
-     style=shape.xcross,
-     location=location.top,
-     color=color.new(#ff4d6a, 0),
-     size=size.small,
-     text="EXIT")
+bs_putTheta(S, K, T, r, sig) =>
+    d1 = bs_d1(S, K, T, r, sig)
+    d2 = bs_d2(d1, sig, T)
+    (-(S * bs_normPDF(d1) * sig) / (2.0 * math.sqrt(T)) + r * K * math.exp(-r * T) * bs_normCDF(-d2)) / 365.0
 
-// Hedge marker
-plotshape(needsHedge and not needsHedge[1],  // Only on first bar of signal
-     title="Hedge Signal",
-     style=shape.diamond,
-     location=location.absolute,
-     color=color.new(#4a9eff, 0),
-     size=size.tiny,
-     text="Δ HEDGE\n" + hedgeDir,
-     offset=0)
+// ── Premiums & Deltas at each strike row (real Black-Scholes, not proxies) ──
+ceCall1 = bs_call(close, rowStrike1, bs_T, bs_r, bs_sigma)
+ceCall2 = bs_call(close, rowStrike2, bs_T, bs_r, bs_sigma)
+ceCall3 = bs_call(close, rowStrike3, bs_T, bs_r, bs_sigma)
+ceCall4 = bs_call(close, rowStrike4, bs_T, bs_r, bs_sigma)
+ceCall5 = bs_call(close, rowStrike5, bs_T, bs_r, bs_sigma)
 
-// ══════════════════════════════════════════════════════════════════
-//  INFO TABLE  (top-right corner)
-// ══════════════════════════════════════════════════════════════════
+ceDelta1 = bs_callDelta(close, rowStrike1, bs_T, bs_r, bs_sigma)
+ceDelta2 = bs_callDelta(close, rowStrike2, bs_T, bs_r, bs_sigma)
+ceDelta3 = bs_callDelta(close, rowStrike3, bs_T, bs_r, bs_sigma)
+ceDelta4 = bs_callDelta(close, rowStrike4, bs_T, bs_r, bs_sigma)
+ceDelta5 = bs_callDelta(close, rowStrike5, bs_T, bs_r, bs_sigma)
 
-var table t = table.new(
-     position.top_right, 2, 13,
-     bgcolor        = #111318,
-     border_color   = #1e2430,
-     border_width   = 1,
-     frame_color    = #1e2430,
-     frame_width    = 1)
+pePut1 = bs_put(close, rowStrike1, bs_T, bs_r, bs_sigma)
+pePut2 = bs_put(close, rowStrike2, bs_T, bs_r, bs_sigma)
+pePut3 = bs_put(close, rowStrike3, bs_T, bs_r, bs_sigma)
+pePut4 = bs_put(close, rowStrike4, bs_T, bs_r, bs_sigma)
+pePut5 = bs_put(close, rowStrike5, bs_T, bs_r, bs_sigma)
+
+peDelta1 = bs_putDelta(close, rowStrike1, bs_T, bs_r, bs_sigma)
+peDelta2 = bs_putDelta(close, rowStrike2, bs_T, bs_r, bs_sigma)
+peDelta3 = bs_putDelta(close, rowStrike3, bs_T, bs_r, bs_sigma)
+peDelta4 = bs_putDelta(close, rowStrike4, bs_T, bs_r, bs_sigma)
+peDelta5 = bs_putDelta(close, rowStrike5, bs_T, bs_r, bs_sigma)
+
+gammaATM_v  = bs_gamma(close, rowStrike3, bs_T, bs_r, bs_sigma)
+thetaATM_CE = bs_callTheta(close, rowStrike3, bs_T, bs_r, bs_sigma)
+thetaATM_PE = bs_putTheta(close, rowStrike3, bs_T, bs_r, bs_sigma)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 9 ▸ SYNTHETIC OI PROXY  (still NOT real exchange OI)
+// ═══════════════════════════════════════════════════════════════════════
+// DISCLAIMER (also shown directly in the table UI, not just here):
+// Pine Script has no access to real NSE option-chain Open Interest.
+// These figures are volume-derived proxies for RELATIVE comparison only.
+// For real OI, cross-check NSEIndia.com / Sensibull / Opstra.
+
+baseOI = volMA * 100
+
+ceOI1 = math.round(baseOI * 1.10)  // OTM2
+ceOI2 = math.round(baseOI * 1.80)  // OTM1 (typically highest CE OI in real chains)
+ceOI3 = math.round(baseOI * 1.20)  // ATM
+ceOI4 = math.round(baseOI * 0.80)  // ITM1
+ceOI5 = math.round(baseOI * 0.60)  // ITM2
+
+peOI1 = math.round(baseOI * 0.60)  // ITM2
+peOI2 = math.round(baseOI * 0.80)  // ITM1
+peOI3 = math.round(baseOI * 1.20)  // ATM
+peOI4 = math.round(baseOI * 1.80)  // OTM1 (typically highest PE OI in real chains)
+peOI5 = math.round(baseOI * 1.10)  // OTM2
+
+fmtOI(v) =>
+    hasVolData ? str.tostring(math.round(v / 100)) + "L" : "N/A"
+
+// ── Directional Volume Skew (renamed from v2.0's misleading "PCR") ──────
+// This is NOT a Put-Call Ratio — it has no relationship to options data.
+// It is a candle-direction-weighted volume oscillator, relabeled honestly.
+upVolMA   = ta.sma(close > open ? volume : 0.0, 5)
+downVolMA = ta.sma(close < open ? volume : 0.0, 5)
+volSkew   = ta.sma(downVolMA / math.max(upVolMA, 1.0), 10)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 10 ▸ MAX-PAIN-STYLE REFERENCE (correct algorithm, proxy data)
+// ═══════════════════════════════════════════════════════════════════════
+// v2.0 BUG: (otm1PE + otm1CE)/2 is algebraically IDENTICAL to atmStrike on
+// every bar — that "Max Pain" line was mathematically inert, just the ATM
+// strike redrawn under a different label.
+//
+// FIX: implement the actual max-pain algorithm — find the strike where
+// the AGGREGATE intrinsic-value payout to option holders (cost to writers)
+// is minimized, summed across all tracked strikes and weighted by OI.
+// This is run over the proxy OI above. With symmetric proxy OI the result
+// will still tend to sit near the ATM strike — that is a property of the
+// (honestly disclosed) input data, not a bug in the algorithm. A genuinely
+// informative Max Pain line requires real OI from a data vendor.
+
+mp_calcMaxPain(array<float> strikes, array<float> ceOIs, array<float> peOIs) =>
+    float bestK = na
+    float minPayout = na
+    for i = 0 to array.size(strikes) - 1
+        candK = array.get(strikes, i)
+        float payout = 0.0
+        for j = 0 to array.size(strikes) - 1
+            sj   = array.get(strikes, j)
+            ceOj = array.get(ceOIs, j)
+            peOj = array.get(peOIs, j)
+            payout += ceOj * math.max(candK - sj, 0.0)
+            payout += peOj * math.max(sj - candK, 0.0)
+        if na(minPayout) or payout < minPayout
+            minPayout := payout
+            bestK := candK
+    bestK
+
+var float maxPainLevel2 = na
+if showMaxPain and barstate.islast
+    strikesArr = array.from(rowStrike1, rowStrike2, rowStrike3, rowStrike4, rowStrike5)
+    ceOIArr    = array.from(float(ceOI1), float(ceOI2), float(ceOI3), float(ceOI4), float(ceOI5))
+    peOIArr    = array.from(float(peOI1), float(peOI2), float(peOI3), float(peOI4), float(peOI5))
+    maxPainLevel2 := mp_calcMaxPain(strikesArr, ceOIArr, peOIArr)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 11 ▸ OPTION PROFIT CALCULATIONS (Black-Scholes repricing)
+// ═══════════════════════════════════════════════════════════════════════
+// v2.0 used a LINEAR delta approximation (move × constant delta), which
+// ignores convexity (gamma) entirely. Here the option is re-priced via
+// Black-Scholes at the underlying TP level, holding IV and DTE constant
+// for the duration of the trade — a simplification (real IV/DTE drift
+// during the holding period), but materially more accurate than a flat
+// delta multiplier, especially for larger target moves.
+
+// ATM CE
+ceEntryPrem = ceCall3
+ceExitPrem  = bs_call(ceTP, rowStrike3, bs_T, bs_r, bs_sigma)
+ceOptProfit = (ceExitPrem - ceEntryPrem) * lotSize
+ceMaxLoss   = ceEntryPrem * lotSize
+ceNetRR     = ceOptProfit / math.max(ceMaxLoss, 1.0)
+ceProfitPct = ceNetRR * 100
+ceBreakEven = rowStrike3 + ceEntryPrem
+
+// ATM PE
+peEntryPrem = pePut3
+peExitPrem  = bs_put(peTP, rowStrike3, bs_T, bs_r, bs_sigma)
+peOptProfit = (peExitPrem - peEntryPrem) * lotSize
+peMaxLoss   = peEntryPrem * lotSize
+peNetRR     = peOptProfit / math.max(peMaxLoss, 1.0)
+peProfitPct = peNetRR * 100
+peBreakEven = rowStrike3 - peEntryPrem
+
+// OTM1 CE
+ceOTM1Entry   = ceCall2
+ceOTM1Exit    = bs_call(ceTP, rowStrike2, bs_T, bs_r, bs_sigma)
+ceOTM1Profit  = (ceOTM1Exit - ceOTM1Entry) * lotSize
+ceOTM1MaxLoss = ceOTM1Entry * lotSize
+ceOTM1RR      = ceOTM1Profit / math.max(ceOTM1MaxLoss, 1.0)
+ceOTM1ProfPct = ceOTM1RR * 100
+
+// OTM1 PE
+peOTM1Entry   = pePut4
+peOTM1Exit    = bs_put(peTP, rowStrike4, bs_T, bs_r, bs_sigma)
+peOTM1Profit  = (peOTM1Exit - peOTM1Entry) * lotSize
+peOTM1MaxLoss = peOTM1Entry * lotSize
+peOTM1RR      = peOTM1Profit / math.max(peOTM1MaxLoss, 1.0)
+peOTM1ProfPct = peOTM1RR * 100
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 12 ▸ ENTRY LABELS
+// ═══════════════════════════════════════════════════════════════════════
+
+if buyCE and showLabels
+    lbl = "🟢 BUY CALL (CE)\n" +
+          "══════════════════\n" +
+          "Underlying  : " + str.tostring(close,        format.mintick) + "\n" +
+          "Strike (CE) : " + str.tostring(rowStrike3)                   + "\n" +
+          "BS Premium  : " + str.tostring(ceEntryPrem,  format.mintick) + "  (IV " + str.tostring(bsIV,"#.#") + "% DTE " + str.tostring(bsDTE) + ")\n" +
+          "──────────────────\n" +
+          "SL (spot)   : " + str.tostring(ceSL,         format.mintick) + "\n" +
+          "TP (spot)   : " + str.tostring(ceTP,         format.mintick) + "\n" +
+          "Break-Even  : " + str.tostring(ceBreakEven,  format.mintick) + "\n" +
+          "──────────────────\n" +
+          "Est. Profit : ₹"  + str.tostring(math.round(ceOptProfit))    + "  (BS repricing at TP)\n" +
+          "Max Loss    : ₹"  + str.tostring(math.round(ceMaxLoss))      + "\n" +
+          "Return      : "   + str.tostring(ceProfitPct, "#.#")        + "%\n" +
+          "Option RR   : 1:" + str.tostring(ceNetRR,    "#.#")          + "\n" +
+          "──────────────────\n" +
+          "MTF Score   : "   + str.tostring(bullCount)                  + "/3\n" +
+          "RSI         : "   + str.tostring(rsi, "#.#")                 + "\n" +
+          "Delta (ATM) : "   + str.tostring(ceDelta3, "#.##")           + "\n" +
+          "θ Decay/day : ₹" + str.tostring(math.round(thetaATM_CE * lotSize)) + "\n" +
+          "⚠ This is an indicator, not an auto-trading strategy — no orders are placed."
+    label.new(bar_index, low - atr * 1.0,
+              text=lbl, style=label.style_label_up,
+              color=color.new(color.green, 5),
+              textcolor=color.white, size=size.normal)
+
+if buyPE and showLabels
+    lbl = "🔴 BUY PUT (PE)\n" +
+          "══════════════════\n" +
+          "Underlying  : " + str.tostring(close,        format.mintick) + "\n" +
+          "Strike (PE) : " + str.tostring(rowStrike3)                   + "\n" +
+          "BS Premium  : " + str.tostring(peEntryPrem,  format.mintick) + "  (IV " + str.tostring(bsIV,"#.#") + "% DTE " + str.tostring(bsDTE) + ")\n" +
+          "──────────────────\n" +
+          "SL (spot)   : " + str.tostring(peSL,         format.mintick) + "\n" +
+          "TP (spot)   : " + str.tostring(peTP,         format.mintick) + "\n" +
+          "Break-Even  : " + str.tostring(peBreakEven,  format.mintick) + "\n" +
+          "──────────────────\n" +
+          "Est. Profit : ₹"  + str.tostring(math.round(peOptProfit))    + "  (BS repricing at TP)\n" +
+          "Max Loss    : ₹"  + str.tostring(math.round(peMaxLoss))      + "\n" +
+          "Return      : "   + str.tostring(peProfitPct, "#.#")        + "%\n" +
+          "Option RR   : 1:" + str.tostring(peNetRR,    "#.#")          + "\n" +
+          "──────────────────\n" +
+          "MTF Score   : "   + str.tostring(bearCount)                  + "/3\n" +
+          "RSI         : "   + str.tostring(rsi, "#.#")                 + "\n" +
+          "Delta (ATM) : "   + str.tostring(peDelta3, "#.##")           + "\n" +
+          "θ Decay/day : ₹" + str.tostring(math.round(thetaATM_PE * lotSize)) + "\n" +
+          "⚠ This is an indicator, not an auto-trading strategy — no orders are placed."
+    label.new(bar_index, high + atr * 1.0,
+              text=lbl, style=label.style_label_down,
+              color=color.new(color.red, 5),
+              textcolor=color.white, size=size.normal)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 13 ▸ SL / TP / BREAK-EVEN LINES
+// ═══════════════════════════════════════════════════════════════════════
+
+var line ceSLLine  = na
+var line ceTPLine  = na
+var line ceBELine  = na
+var line peSLLine  = na
+var line peTPLine  = na
+var line peBELine  = na
+
+if buyCE and showLines
+    line.delete(ceSLLine)
+    line.delete(ceTPLine)
+    line.delete(ceBELine)
+    ceSLLine := line.new(bar_index, ceSL,        bar_index + 40, ceSL,        color=color.red,    width=2, style=line.style_dashed)
+    ceTPLine := line.new(bar_index, ceTP,        bar_index + 40, ceTP,        color=color.lime,   width=2, style=line.style_dashed)
+    ceBELine := line.new(bar_index, ceBreakEven, bar_index + 40, ceBreakEven, color=color.yellow, width=1, style=line.style_dotted)
+
+if buyPE and showLines
+    line.delete(peSLLine)
+    line.delete(peTPLine)
+    line.delete(peBELine)
+    peSLLine := line.new(bar_index, peSL,        bar_index + 40, peSL,        color=color.red,    width=2, style=line.style_dashed)
+    peTPLine := line.new(bar_index, peTP,        bar_index + 40, peTP,        color=color.lime,   width=2, style=line.style_dashed)
+    peBELine := line.new(bar_index, peBreakEven, bar_index + 40, peBreakEven, color=color.yellow, width=1, style=line.style_dotted)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 14 ▸ MAX-PAIN-STYLE LINE
+// ═══════════════════════════════════════════════════════════════════════
+
+var line maxPainLine  = na
+var label maxPainLbl  = na
+
+if showMaxPain and barstate.islast and not na(maxPainLevel2)
+    line.delete(maxPainLine)
+    label.delete(maxPainLbl)
+    maxPainLine := line.new(bar_index - 60, maxPainLevel2, bar_index + 5, maxPainLevel2,
+                            color=color.fuchsia, width=2, style=line.style_solid)
+    maxPainLbl  := label.new(bar_index + 5, maxPainLevel2,
+                             text="⚡ Max-Pain PROXY: " + str.tostring(maxPainLevel2) + " (proxy OI — not exchange data)",
+                             style=label.style_label_left,
+                             color=color.new(color.fuchsia, 20),
+                             textcolor=color.white, size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 15 ▸ CHART PLOTS
+// ═══════════════════════════════════════════════════════════════════════
+
+plot(emaF,    "EMA 9",  color=color.aqua,   linewidth=1)
+plot(emaS,    "EMA 21", color=color.yellow, linewidth=1)
+plot(emaT,    "EMA 50", color=color.orange, linewidth=2)
+plot(vwapVal, "VWAP",   color=color.purple, linewidth=2)
+
+plotshape(buyCE, "BUY CE ▲", shape.triangleup,   location.belowbar, color.lime, size=size.large)
+plotshape(buyPE, "BUY PE ▼", shape.triangledown, location.abovebar, color.red,  size=size.large)
+
+bgcolor(showBG and bullStack ? color.new(color.green, 93) :
+        showBG and bearStack ? color.new(color.red,   93) : na,
+        title="Trend BG")
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 16 ▸ INFO DASHBOARD TABLE  (top-right)
+// ═══════════════════════════════════════════════════════════════════════
+
+var table infoT = table.new(position.top_right, 2, 11,
+                             bgcolor=color.new(color.black, 72),
+                             border_width=1, border_color=color.new(color.gray, 50))
 
 if barstate.islast
-    // Header
-    table.cell(t, 0, 0, "SHORT STRADDLE ALGO",
-         text_color=#00e5b0, text_size=size.small,
-         bgcolor=#0a0c14, text_halign=text.align_left)
-    table.cell(t, 1, 0,
-         v_inTrade ? "● LIVE" : "○ FLAT",
-         text_color=v_inTrade ? #00e5b0 : #4a5568,
-         text_size=size.small, bgcolor=#0a0c14)
+    hBG   = color.new(color.navy,  30)
+    trend = bullStack ? "🟢 BULLISH" : bearStack ? "🔴 BEARISH" : "⚪ SIDEWAYS"
+    mtfTxt = str.tostring(bullCount) + "↑  /  " + str.tostring(bearCount) + "↓  of  3"
+    skewLbl = volSkew > 1.2 ? "Selling Pressure" : volSkew < 0.7 ? "Buying Pressure" : "Neutral"
+    skewClr = volSkew > 1.2 ? color.red : volSkew < 0.7 ? color.lime : color.yellow
 
-    // Data rows: [label, value, value_color]
-    pnlCol = v_inTrade ? (currentPnL >= 0 ? #00e5b0 : #ff4d6a) : #4a5568
-    hedgeCol = math.abs(netΔ) > deltaThreshAbs ? #ffd166 : #00e5b0
+    table.cell(infoT, 0, 0, "📊 TREND",    text_color=color.white, bgcolor=hBG, text_size=size.small)
+    table.cell(infoT, 1, 0, trend,          text_color=color.white,              text_size=size.small)
 
-    _row(row, lbl, val, col) =>
-        table.cell(t, 0, row, lbl,  text_color=#4a5568, text_size=size.tiny, text_halign=text.align_left,  bgcolor=#111318)
-        table.cell(t, 1, row, val,  text_color=col,     text_size=size.tiny, text_halign=text.align_right, bgcolor=#111318)
+    table.cell(infoT, 0, 1, "🕐 MTF",      text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 1, mtfTxt,         text_color=color.yellow, text_size=size.small)
 
-    _row(1,  "SPOT",         str.tostring(math.round(spot)),                    #e2e8f0)
-    _row(2,  "STRIKE",       v_inTrade ? str.tostring(v_strike) : str.tostring(atmStrike(spot)) + "*", #e2e8f0)
-    _row(3,  "IV",           str.tostring(math.round(liveIV * 1000) / 10) + "%",  #e2e8f0)
-    _row(4,  "DAYS LEFT",    str.tostring(math.round(_daysToExpiry() * 10) / 10) + "d",  #e2e8f0)
-    _row(5,  "NET Δ",        v_inTrade ? str.tostring(math.round(netΔ * 100) / 100) : "—",  hedgeCol)
-    _row(6,  "NET Θ/day",    v_inTrade ? "₹" + str.tostring(math.round(netΘ))     : "—",  #00e5b0)
-    _row(7,  "VEGA/1%",      v_inTrade ? "₹" + str.tostring(math.round(netVega))  : "—",  #4a9eff)
-    _row(8,  "CREDIT",       v_inTrade ? "₹" + str.tostring(math.round(v_totalCredit)) : "—",  #ffd166)
-    _row(9,  "P&L",          v_inTrade ? "₹" + str.tostring(math.round(currentPnL))   : "—",  pnlCol)
-    _row(10, "TARGET",       v_inTrade ? "₹" + str.tostring(math.round(profitTarget))  : "—",  #00e5b0)
-    _row(11, "STOP LOSS",    v_inTrade ? "₹" + str.tostring(math.round(stopLossAmt))   : "—",  #ff4d6a)
-    _row(12, "TOTAL TRADES", str.tostring(v_tradeCount),                         #e2e8f0)
+    table.cell(infoT, 0, 2, "📉 RSI",      text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 2, str.tostring(rsi, "#.##"),
+               text_color=rsi > rsiBull ? color.lime : rsi < rsiBear ? color.red : color.orange,
+               text_size=size.small)
 
-// ══════════════════════════════════════════════════════════════════
-//  ALERTS  (set these in TradingView Alert Manager)
-// ══════════════════════════════════════════════════════════════════
+    table.cell(infoT, 0, 3, "💧 VWAP",     text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 3, close > vwapVal ? "Above ✅" : "Below ❌",
+               text_color=close > vwapVal ? color.lime : color.red, text_size=size.small)
 
-alertcondition(canEnter,
-     title   = "🟢 Straddle Entry",
-     message = "SHORT STRADDLE ENTRY | Strike={{plot_0}} | IV={{plot_1}}% | Credit={{plot_2}} | Time={{time}}")
+    table.cell(infoT, 0, 4, "📦 Volume",   text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 4, not hasVolData ? "No Data ⚠" : (volume > volMA * volMult ? "🔥 High ✅" : "💤 Low ❌"),
+               text_color=not hasVolData ? color.orange : (volume > volMA * volMult ? color.lime : color.gray), text_size=size.small)
 
-alertcondition(doExit,
-     title   = "🔴 Straddle Exit",
-     message = "STRADDLE EXIT | Reason: P&L={{plot_0}} | Time={{time}}")
+    table.cell(infoT, 0, 5, "📡 Vol Skew",  text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 5, str.tostring(volSkew, "#.##") + "  " + skewLbl + "  (NOT options PCR)",
+               text_color=skewClr, text_size=size.small)
 
-alertcondition(needsHedge and not needsHedge[1],
-     title   = "🔵 Delta Hedge Needed",
-     message = "DELTA HEDGE REQUIRED | Direction: {{hedgeDir}} | Net Delta={{netΔ}} | Qty={{hedgeQty}} units futures")
+    table.cell(infoT, 0, 6, "⚡ ATR",      text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 6, str.tostring(atr, format.mintick), text_color=color.white, text_size=size.small)
+
+    table.cell(infoT, 0, 7, "💎 ATM",      text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 7, str.tostring(atmStrike) + "  (Δ=" + str.tostring(ceDelta3,"#.##") + ")",
+               text_color=color.yellow, text_size=size.small)
+
+    table.cell(infoT, 0, 8, "🕑 Session",  text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 8, inSession ? "OPEN ✅" : "CLOSED ❌",
+               text_color=inSession ? color.lime : color.red, text_size=size.small)
+
+    table.cell(infoT, 0, 9, "📐 IV / DTE", text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 9, str.tostring(bsIV,"#.#") + "% / " + str.tostring(bsDTE) + "d", text_color=color.aqua, text_size=size.small)
+
+    table.cell(infoT, 0, 10, "🔢 Symbol",  text_color=color.white, text_size=size.small)
+    table.cell(infoT, 1, 10, isIndexSym ? "INDEX (vol filter bypassed)" : "FUT/STOCK", text_color=color.white, text_size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 17 ▸ OI CHAIN TABLE  (bottom-right)
+// ═══════════════════════════════════════════════════════════════════════
+
+var table oiT = table.new(position.bottom_right, 7, 13,
+                           bgcolor=color.new(color.black, 78),
+                           border_width=1, border_color=color.new(color.gray, 60))
+
+if showOITable and barstate.islast
+    hdrBG  = color.new(color.navy,   20)
+    atmBG  = color.new(color.teal,   60)
+    calcBG = color.new(color.maroon, 60)
+    warnBG = color.new(color.red,    55)
+
+    // ── Header Row ────────────────────────────────────────────────────
+    table.cell(oiT, 0, 0, "CE OI↑(proxy)", text_color=color.lime,    bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 1, 0, "CE Δ",          text_color=color.lime,    bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 2, 0, "CE Prem (BS)",  text_color=color.lime,    bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 3, 0, "⭐ STRIKE",     text_color=color.yellow,  bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 4, 0, "PE Prem (BS)",  text_color=color.red,     bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 5, 0, "PE Δ",          text_color=color.red,     bgcolor=hdrBG, text_size=size.small)
+    table.cell(oiT, 6, 0, "PE OI↓(proxy)", text_color=color.red,     bgcolor=hdrBG, text_size=size.small)
+
+    // ── Disclaimer / BS-inputs row ──────────────────────────────────────
+    table.cell(oiT, 0, 1, "⚠ OI = PROXY", text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 1, 1, "not real",      text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 2, 1, "IV " + str.tostring(bsIV,"#.#") + "%", text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 3, 1, "DTE " + str.tostring(bsDTE),           text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 4, 1, "r " + str.tostring(bsRate,"#.#") + "%", text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 5, 1, "Premiums =",    text_color=color.white, bgcolor=warnBG, text_size=size.small)
+    table.cell(oiT, 6, 1, "real B-S",      text_color=color.white, bgcolor=warnBG, text_size=size.small)
+
+    // ── Row 2: OTM2 CE / ITM2 PE (rowStrike1) ───────────────────────────
+    table.cell(oiT, 0, 2, fmtOI(ceOI1),                          text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 2, str.tostring(ceDelta1, "#.##"),         text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 2, str.tostring(ceCall1,  format.mintick), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 3, 2, str.tostring(rowStrike1),               text_color=color.gray, text_size=size.small)
+    table.cell(oiT, 4, 2, str.tostring(pePut1,   format.mintick), text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 5, 2, str.tostring(peDelta1, "#.##"),         text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 6, 2, fmtOI(peOI1),                           text_color=color.red,  text_size=size.small)
+
+    // ── Row 3: OTM1 CE / ITM1 PE (rowStrike2) ───────────────────────────
+    table.cell(oiT, 0, 3, fmtOI(ceOI2),                          text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 3, str.tostring(ceDelta2, "#.##"),         text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 3, str.tostring(ceCall2,  format.mintick), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 3, 3, str.tostring(rowStrike2),               text_color=color.silver, text_size=size.small)
+    table.cell(oiT, 4, 3, str.tostring(pePut2,   format.mintick), text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 5, 3, str.tostring(peDelta2, "#.##"),         text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 6, 3, fmtOI(peOI2),                           text_color=color.red,  text_size=size.small)
+
+    // ── Row 4: ATM (rowStrike3) ──────────────────────────────────────────
+    table.cell(oiT, 0, 4, fmtOI(ceOI3),                          text_color=color.lime, bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 1, 4, str.tostring(ceDelta3, "#.##"),         text_color=color.lime, bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 2, 4, str.tostring(ceCall3,  format.mintick), text_color=color.lime, bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 3, 4, "⭐ " + str.tostring(rowStrike3),       text_color=color.yellow, bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 4, 4, str.tostring(pePut3,   format.mintick), text_color=color.red,  bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 5, 4, str.tostring(peDelta3, "#.##"),         text_color=color.red,  bgcolor=atmBG, text_size=size.small)
+    table.cell(oiT, 6, 4, fmtOI(peOI3),                           text_color=color.red,  bgcolor=atmBG, text_size=size.small)
+
+    // ── Row 5: ITM1 CE / OTM1 PE (rowStrike4) ───────────────────────────
+    table.cell(oiT, 0, 5, fmtOI(ceOI4),                          text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 5, str.tostring(ceDelta4, "#.##"),         text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 5, str.tostring(ceCall4,  format.mintick), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 3, 5, str.tostring(rowStrike4),               text_color=color.silver, text_size=size.small)
+    table.cell(oiT, 4, 5, str.tostring(pePut4,   format.mintick), text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 5, 5, str.tostring(peDelta4, "#.##"),         text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 6, 5, fmtOI(peOI4),                           text_color=color.red,  text_size=size.small)
+
+    // ── Row 6: ITM2 CE / OTM2 PE (rowStrike5) ───────────────────────────
+    table.cell(oiT, 0, 6, fmtOI(ceOI5),                          text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 6, str.tostring(ceDelta5, "#.##"),         text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 6, str.tostring(ceCall5,  format.mintick), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 3, 6, str.tostring(rowStrike5),               text_color=color.gray, text_size=size.small)
+    table.cell(oiT, 4, 6, str.tostring(pePut5,   format.mintick), text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 5, 6, str.tostring(peDelta5, "#.##"),         text_color=color.red,  text_size=size.small)
+    table.cell(oiT, 6, 6, fmtOI(peOI5),                           text_color=color.red,  text_size=size.small)
+
+    // ── Separator ─────────────────────────────────────────────────────
+    table.cell(oiT, 0, 7, "── OPTION PROFIT CALC (Black-Scholes) ──", text_color=color.yellow, bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 1, 7, "", bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 2, 7, "", bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 3, 7, "", bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 4, 7, "", bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 5, 7, "", bgcolor=calcBG, text_size=size.small)
+    table.cell(oiT, 6, 7, "", bgcolor=calcBG, text_size=size.small)
+
+    // ── ATM CE Profit Row ─────────────────────────────────────────────
+    table.cell(oiT, 0, 8, "ATM CE ▶ Est. Profit", text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 8, "₹" + str.tostring(math.round(ceOptProfit)), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 8, "Max Loss",  text_color=color.red, text_size=size.small)
+    table.cell(oiT, 3, 8, "₹" + str.tostring(math.round(ceMaxLoss)), text_color=color.red, text_size=size.small)
+    table.cell(oiT, 4, 8, "Return",    text_color=color.white, text_size=size.small)
+    table.cell(oiT, 5, 8, str.tostring(ceProfitPct, "#.#") + "%", text_color=color.aqua, text_size=size.small)
+    table.cell(oiT, 6, 8, "RR 1:" + str.tostring(ceNetRR, "#.#"), text_color=color.yellow, text_size=size.small)
+
+    // ── OTM1 CE Profit Row ───────────────────────────────────────────
+    table.cell(oiT, 0, 9, "OTM1 CE ▶ Est. Profit", text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 1, 9, "₹" + str.tostring(math.round(ceOTM1Profit)), text_color=color.lime, text_size=size.small)
+    table.cell(oiT, 2, 9, "Max Loss", text_color=color.red, text_size=size.small)
+    table.cell(oiT, 3, 9, "₹" + str.tostring(math.round(ceOTM1MaxLoss)), text_color=color.red, text_size=size.small)
+    table.cell(oiT, 4, 9, "Return", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 5, 9, str.tostring(ceOTM1ProfPct, "#.#") + "%", text_color=color.aqua, text_size=size.small)
+    table.cell(oiT, 6, 9, "RR 1:" + str.tostring(ceOTM1RR, "#.#"), text_color=color.yellow, text_size=size.small)
+
+    // ── ATM PE Profit Row ─────────────────────────────────────────────
+    table.cell(oiT, 0, 10, "ATM PE ▶ Est. Profit", text_color=color.red, text_size=size.small)
+    table.cell(oiT, 1, 10, "₹" + str.tostring(math.round(peOptProfit)), text_color=color.red, text_size=size.small)
+    table.cell(oiT, 2, 10, "Max Loss", text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 3, 10, "₹" + str.tostring(math.round(peMaxLoss)), text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 4, 10, "Return", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 5, 10, str.tostring(peProfitPct, "#.#") + "%", text_color=color.aqua, text_size=size.small)
+    table.cell(oiT, 6, 10, "RR 1:" + str.tostring(peNetRR, "#.#"), text_color=color.yellow, text_size=size.small)
+
+    // ── OTM1 PE Profit Row ───────────────────────────────────────────
+    table.cell(oiT, 0, 11, "OTM1 PE ▶ Est. Profit", text_color=color.red, text_size=size.small)
+    table.cell(oiT, 1, 11, "₹" + str.tostring(math.round(peOTM1Profit)), text_color=color.red, text_size=size.small)
+    table.cell(oiT, 2, 11, "Max Loss", text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 3, 11, "₹" + str.tostring(math.round(peOTM1MaxLoss)), text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 4, 11, "Return", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 5, 11, str.tostring(peOTM1ProfPct, "#.#") + "%", text_color=color.aqua, text_size=size.small)
+    table.cell(oiT, 6, 11, "RR 1:" + str.tostring(peOTM1RR, "#.#"), text_color=color.yellow, text_size=size.small)
+
+    // ── Greeks / Max-Pain Row ─────────────────────────────────────────
+    table.cell(oiT, 0, 12, "Γ (ATM)", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 1, 12, str.tostring(gammaATM_v, "#.####"), text_color=color.aqua, text_size=size.small)
+    table.cell(oiT, 2, 12, "θ CE/day", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 3, 12, "₹" + str.tostring(math.round(thetaATM_CE * lotSize)), text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 4, 12, "θ PE/day", text_color=color.white, text_size=size.small)
+    table.cell(oiT, 5, 12, "₹" + str.tostring(math.round(thetaATM_PE * lotSize)), text_color=color.orange, text_size=size.small)
+    table.cell(oiT, 6, 12, "MaxPain≈" + (na(maxPainLevel2) ? "n/a" : str.tostring(maxPainLevel2)), text_color=color.fuchsia, text_size=size.small)
+
+// ═══════════════════════════════════════════════════════════════════════
+//  SECTION 18 ▸ ALERTS
+// ═══════════════════════════════════════════════════════════════════════
+
+alertcondition(buyCE,        "🟢 BUY CALL (CE)",    "BUY CALL CE Signal on {{ticker}} | Entry: {{close}} | Check OI Table for Strike & Premium")
+alertcondition(buyPE,        "🔴 BUY PUT (PE)",     "BUY PUT PE Signal on {{ticker}}  | Entry: {{close}} | Check OI Table for Strike & Premium")
+alertcondition(buyCE or buyPE, "⚡ Any Option Signal", "Option Signal on {{ticker}} at {{close}} — Check CE/PE labels for full details")
+
+// =============================================================================
+// SUPPORT & RESISTANCE MODULE (independent sub-system, prefixed "sr_")
+// Functionally unchanged from v2.0 — no quant issues were found in this part.
+// Delete this whole block if you don't need S/R levels; nothing above
+// depends on it.
+// =============================================================================
+
+sr_pivotLen    = input.int(10, "Pivot Lookback (bars each side)", minval=2, maxval=50, group="Support / Resistance")
+sr_maxLevels   = input.int(6, "Max Levels Per Side", minval=1, maxval=15, group="Support / Resistance")
+sr_mergeATR    = input.float(0.5, "Merge Nearby Levels (x ATR)", minval=0.0, step=0.1, group="Support / Resistance")
+sr_lineWidth   = input.int(2, "Line Width", minval=1, maxval=4, group="Support / Resistance")
+sr_showLabels  = input.bool(true, "Show Price Labels", group="Support / Resistance")
+sr_keepBroken  = input.bool(true, "Keep Broken Levels (dashed)", group="Support / Resistance")
+sr_resColor    = input.color(color.red, "Resistance Color", group="Support / Resistance")
+sr_supColor    = input.color(color.green, "Support Color", group="Support / Resistance")
+sr_brokenColor = input.color(color.new(color.gray, 30), "Broken Level Color", group="Support / Resistance")
+sr_alertsOn    = input.bool(true, "Enable Break Alerts", group="Support / Resistance")
+
+var line[]  sr_resLines  = array.new_line()
+var line[]  sr_supLines  = array.new_line()
+var label[] sr_resLabels = array.new_label()
+var label[] sr_supLabels = array.new_label()
+var float[] sr_resPrices = array.new_float()
+var float[] sr_supPrices = array.new_float()
+var bool[]  sr_resBroken = array.new_bool()
+var bool[]  sr_supBroken = array.new_bool()
+
+sr_atr = ta.atr(14)
+
+sr_ph = ta.pivothigh(high, sr_pivotLen, sr_pivotLen)
+sr_pl = ta.pivotlow(low, sr_pivotLen, sr_pivotLen)
+
+sr_hasNearby(arr, price, tol) =>
+    bool found = false
+    if array.size(arr) > 0
+        for i = 0 to array.size(arr) - 1
+            if math.abs(array.get(arr, i) - price) <= tol
+                found := true
+    found
+
+sr_addResistance(price, anchorBar) =>
+    tol = sr_mergeATR * sr_atr
+    if not sr_hasNearby(sr_resPrices, price, tol)
+        ln = line.new(anchorBar, price, anchorBar + 1, price, extend=extend.right, color=sr_resColor, width=sr_lineWidth)
+        array.push(sr_resLines, ln)
+        array.push(sr_resPrices, price)
+        array.push(sr_resBroken, false)
+        if sr_showLabels
+            lb = label.new(anchorBar, price, "R: " + str.tostring(price, format.mintick), style=label.style_label_down, color=color.new(sr_resColor, 85), textcolor=sr_resColor, size=size.small)
+            array.push(sr_resLabels, lb)
+        if array.size(sr_resLines) > sr_maxLevels
+            line.delete(array.shift(sr_resLines))
+            array.shift(sr_resPrices)
+            array.shift(sr_resBroken)
+            if sr_showLabels and array.size(sr_resLabels) > 0
+                label.delete(array.shift(sr_resLabels))
+
+sr_addSupport(price, anchorBar) =>
+    tol = sr_mergeATR * sr_atr
+    if not sr_hasNearby(sr_supPrices, price, tol)
+        ln = line.new(anchorBar, price, anchorBar + 1, price, extend=extend.right, color=sr_supColor, width=sr_lineWidth)
+        array.push(sr_supLines, ln)
+        array.push(sr_supPrices, price)
+        array.push(sr_supBroken, false)
+        if sr_showLabels
+            lb = label.new(anchorBar, price, "S: " + str.tostring(price, format.mintick), style=label.style_label_up, color=color.new(sr_supColor, 85), textcolor=sr_supColor, size=size.small)
+            array.push(sr_supLabels, lb)
+        if array.size(sr_supLines) > sr_maxLevels
+            line.delete(array.shift(sr_supLines))
+            array.shift(sr_supPrices)
+            array.shift(sr_supBroken)
+            if sr_showLabels and array.size(sr_supLabels) > 0
+                label.delete(array.shift(sr_supLabels))
+
+if not na(sr_ph)
+    sr_addResistance(sr_ph, bar_index - sr_pivotLen)
+
+if not na(sr_pl)
+    sr_addSupport(sr_pl, bar_index - sr_pivotLen)
+
+bool sr_resBrokeNow = false
+bool sr_supBrokeNow = false
+
+if array.size(sr_resPrices) > 0
+    for i = 0 to array.size(sr_resPrices) - 1
+        lvlPrice  = array.get(sr_resPrices, i)
+        lvlBroken = array.get(sr_resBroken, i)
+        if not lvlBroken and close > lvlPrice and close[1] <= lvlPrice
+            array.set(sr_resBroken, i, true)
+            sr_resBrokeNow := true
+            lvlLine = array.get(sr_resLines, i)
+            line.set_x2(lvlLine, bar_index)
+            line.set_extend(lvlLine, extend.none)
+            line.set_style(lvlLine, line.style_dashed)
+            line.set_color(lvlLine, sr_keepBroken ? sr_brokenColor : color.new(sr_resColor, 100))
+            if sr_alertsOn
+                alert("Resistance broken at " + str.tostring(lvlPrice, format.mintick), alert.freq_once_per_bar_close)
+
+if array.size(sr_supPrices) > 0
+    for i = 0 to array.size(sr_supPrices) - 1
+        lvlPrice  = array.get(sr_supPrices, i)
+        lvlBroken = array.get(sr_supBroken, i)
+        if not lvlBroken and close < lvlPrice and close[1] >= lvlPrice
+            array.set(sr_supBroken, i, true)
+            sr_supBrokeNow := true
+            lvlLine = array.get(sr_supLines, i)
+            line.set_x2(lvlLine, bar_index)
+            line.set_extend(lvlLine, extend.none)
+            line.set_style(lvlLine, line.style_dashed)
+            line.set_color(lvlLine, sr_keepBroken ? sr_brokenColor : color.new(sr_supColor, 100))
+            if sr_alertsOn
+                alert("Support broken at " + str.tostring(lvlPrice, format.mintick), alert.freq_once_per_bar_close)
+
+alertcondition(sr_resBrokeNow, title="Resistance Broken", message="Price closed above a resistance level")
+alertcondition(sr_supBrokeNow, title="Support Broken", message="Price closed below a support level")
+
+// =============================================================================
+// CHANGELOG — v2.0 → v3.0 (fixes from professional review)
+// =============================================================================
+// 1. Replaced ATR-based "premium proxy" with a real Black-Scholes engine
+//    (user supplies IV + DTE; previously ATR was silently conflated with IV).
+// 2. Fixed Max Pain: old formula (otm1PE+otm1CE)/2 was algebraically always
+//    equal to atmStrike — a no-op dressed as a feature. Replaced with an
+//    actual payout-minimization algorithm over proxy OI, honestly labeled.
+// 3. Renamed the fake "PCR" (was just candle-direction volume, unrelated to
+//    options data) to "Vol Skew" with an explicit "NOT options PCR" label.
+// 4. Added barstate.isconfirmed gating so signals can no longer flicker
+//    true→false intrabar and fire a false alert before the bar closes.
+// 5. Updated default lot size to current NSE values and added an explicit
+//    "verify before live use" warning, since SEBI revises these periodically.
+// 6. Added an index-symbol bypass for the volume filter — spot indices
+//    report zero volume on TradingView and would otherwise silently block
+//    every signal.
+// 7. Put deltas now correctly negative (bs_putDelta), instead of v2.0
+//    reusing a positive call-delta constant for puts.
+// 8. Option profit is now computed via Black-Scholes repricing at the
+//    target spot level (captures gamma/convexity) instead of a flat
+//    delta × move linear approximation.
+// 9. Proxy-data disclaimers are now shown directly in the table UI, not
+//    just buried in code comments.
+// 10. Added basic input validation (EMA ordering, RSI ordering) via
+//     runtime.error() instead of failing silently.
+//
+// REMAINING LIMITATIONS (cannot be fixed inside Pine Script alone):
+// - OI is still a volume-derived proxy, not real exchange Open Interest.
+//   Real OI requires an external data feed Pine does not have access to.
+// - This is an indicator, not a strategy — no orders are placed and no
+//   backtest exists in this file. See the companion strategy() file for
+//   a real backtest of the directional signal engine.
+// - Black-Scholes assumes constant IV/T through the trade; it does not
+//   model IV crush, skew, or bid-ask spread.
+// =============================================================================
